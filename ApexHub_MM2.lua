@@ -1972,6 +1972,17 @@ function Combat.step(dependencies: CombatStepDependencies)
 	local readOption, readNumber, ready = dependencies.ReadOption, dependencies.ReadNumber, dependencies.Ready
 	if combat.Busy or not round.InRound() then return end
 
+	-- auto fling: works whatever role we have, retries every 2s until the target is really gone
+	for _, spec in ipairs({ { "AutoFlingSheriff", "Sheriff" }, { "AutoFlingMurderer", "Murderer" } }) do
+		if readOption(spec[1], false) and ready("auto" .. spec[1], 2) then
+			local target = if spec[2] == "Sheriff" then round.Sheriff() else round.Murderer()
+			if target and target ~= dependencies.Player and combat.Fling then
+				combat.Fling(target, readNumber("FlingPower", 180))
+				return
+			end
+		end
+	end
+
 	if round.MyRole() == "Murderer" then
 		if not round.Tool(dependencies.Player, "Weapon_Knife") then return end
 		local throwing = quest.Wants("Throw")
@@ -2746,7 +2757,7 @@ end
 function Lifecycle.panic(dependencies)
 	local options = dependencies.Options
 	local kills = {
-		"AutoCoins", "AutoKillAll", "AutoKillSheriff", "KillAura", "AutoShoot",
+		"AutoCoins", "AutoKillAll", "AutoKillSheriff", "AutoFlingSheriff", "AutoFlingMurderer", "KillAura", "AutoShoot",
 		"AutoGrabGun", "EspOn", "Fly", "Noclip", "SpeedOn", "JumpOn",
 		"InfJump", "Godmode", "Invisibility", "AutoEvade", "Triggerbot",
 		"HitboxExpand", "KnifeSilentAim", "GunSilentAim", "EspCoins", "EspTraps",
@@ -5621,6 +5632,16 @@ local function buildCombatInterface(tabs: any, controls: any, dependencies: Inte
 		Rounding = 0,
 		Title = "Fling Power",
 	})
+	controls["AutoFlingSheriff"] = section:CreateToggle("AutoFlingSheriff", {
+		Default = false,
+		Description = "Keeps flinging the sheriff or hero until they are gone",
+		Title = "Auto Fling Sheriff",
+	})
+	controls["AutoFlingMurderer"] = section:CreateToggle("AutoFlingMurderer", {
+		Default = false,
+		Description = "Keeps flinging the murderer until they are gone",
+		Title = "Auto Fling Murderer",
+	})
 	controls["HitboxExpand"] = section:CreateToggle("HitboxExpand", {
 		Default = false,
 		Title = "Hitbox Expander",
@@ -7327,6 +7348,8 @@ function Mobile.create(dependencies)
 				{ Toggle = "KillAura", Label = "Kill Aura" },
 				{ Toggle = "AutoKillAll", Label = "Auto Kill All" },
 				{ Toggle = "AutoKillSheriff", Label = "Auto Kill Sheriff" },
+				{ Toggle = "AutoFlingSheriff", Label = "Auto Fling Sheriff" },
+				{ Toggle = "AutoFlingMurderer", Label = "Auto Fling Murderer" },
 				{ Toggle = "AutoShoot", Label = "Auto Shoot" },
 				{ Toggle = "Triggerbot", Label = "Triggerbot" },
 				{ Header = "AIM" },
