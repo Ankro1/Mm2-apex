@@ -1165,6 +1165,7 @@ function Esp.update(dependencies: EspUpdateDependencies)
 		roles = { Murderer = true, Sheriff = true, Hero = true, Innocent = true }
 	end
 	local shown = 0
+	local knownRoles = { Murderer = true, Sheriff = true, Hero = true, Innocent = true }
 	local localRoot = dependencies.LocalParts()
 	for _, player: any in ipairs(dependencies.Players:GetPlayers() :: any) do
 		if player == dependencies.Player then continue end
@@ -1178,6 +1179,8 @@ function Esp.update(dependencies: EspUpdateDependencies)
 			entry = nil
 		end
 		if character and root and (not humanoid or humanoid.Health > 0) then
+			-- PlayerData can still say Dead (lobby / stale after a round) while the body is alive
+			if role == "Dead" then role = nil end
 			local guessed = Esp.guessRole(player, character)
 			if role == "Hero" then
 				-- authoritative role, keep it
@@ -1187,7 +1190,9 @@ function Esp.update(dependencies: EspUpdateDependencies)
 				role = guessed
 			end
 		end
-		if role and roles[role] and character and root then
+		local passes = role ~= nil and role ~= "Dead"
+			and (roles[role] == true or (not knownRoles[role] and roles.Innocent == true))
+		if passes and character and root then
 			if not entry then
 				local okCreate, created = pcall(dependencies.CreateEntry, player.Name)
 				if not okCreate then
@@ -1215,7 +1220,8 @@ function Esp.update(dependencies: EspUpdateDependencies)
 		end
 	end
 	for player: any, entry in pairs(esp.Entries) do
-		if dependencies.TypeOf(player) == "Instance" and player.Parent ~= dependencies.Players then
+		-- Players is a cloneref: `Parent ~= Players` is always true, that destroyed every entry each tick
+		if dependencies.TypeOf(player) == "Instance" and player.Parent == nil then
 			dependencies.DestroyEntry(entry)
 			esp.Entries[player] = nil
 		end
@@ -1662,6 +1668,181 @@ export type CombatStepDependencies = {
 }
 
 
+function Combat.flingRun(combat, player, localRoot, power)
+	local runService = game:GetService("RunService")
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local targetHumanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not root or not targetHumanoid then return false, "Target is not alive" end
+
+	local myCharacter = localRoot.Parent
+	local localHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
+	local camera = workspace.CurrentCamera
+	local oldCFrame = localRoot.CFrame
+	local oldDestroyHeight = workspace.FallenPartsDestroyHeight
+	if oldDestroyHeight ~= oldDestroyHeight then oldDestroyHeight = -500 end -- NaN left by a dead run
+	local targetHead = character:FindFirstChild("Head") or root
+	local scale = power / 180
+	local startPos = root.Position
+
+	combat.Flinging = true
+	if combat.Mover then
+		combat.Mover.Flinging = true
+		-- farm / other holders rewrite the CFrame every Heartbeat and would kill the fling
+		if combat.Mover.Conn then pcall(combat.Mover.Stop) end
+	end
+	pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end) -- being thrown out of the map must not kill us
+	if camera then pcall(function() camera.CameraSubject = targetHead end) end
+	if localHumanoid then
+		pcall(function() localHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
+	end
+
+	local function targetUsable()
+		return player.Parent ~= nil and root.Parent == character and targetHumanoid.Health > 0
+	end
+	local function mineUsable()
+		return localRoot.Parent ~= nil and (not localHumanoid or localHumanoid.Health > 0)
+	end
+	-- the only thing that counts as success: the target really left (moved far / died / gone)
+	local function launched()
+		if player.Parent == nil or character.Parent == nil or root.Parent ~= character then return true end
+		if targetHumanoid.Health <= 0 then return true end
+		return (root.Position - startPos).Magnitude > 90
+	end
+
+	local function place(offset, angle)
+		local target = CFrame.new(root.Position) * offset * angle
+		if myCharacter then pcall(function() myCharacter:PivotTo(target) end) end
+		localRoot.CFrame = target
+		localRoot.AssemblyLinearVelocity = Vector3.new(9e7, 9e8, 9e7) * scale
+		localRoot.AssemblyAngularVelocity = Vector3.new(9e8, 9e8, 9e8) * scale
+	end
+
+	local function goHome()
+		local returned = os.clock()
+		repeat
+			if not localRoot.Parent then break end
+			local home = oldCFrame * CFrame.new(0, 0.5, 0)
+			if myCharacter then pcall(function() myCharacter:PivotTo(home) end) end
+			localRoot.CFrame = home
+			if localHumanoid then pcall(function() localHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
+			if myCharacter then
+				for _, part in ipairs(myCharacter:GetChildren()) do
+					if part:IsA("BasePart") then
+						part.AssemblyLinearVelocity = Vector3.zero
+						part.AssemblyAngularVelocity = Vector3.zero
+					end
+				end
+			end
+			runService.Heartbeat:Wait()
+		until (localRoot.Position - oldCFrame.Position).Magnitude < 25 or os.clock() - returned > 3
+	end
+
+	-- one spin attempt: returns true when the target's velocity spiked (the hit landed)
+	local function attempt()
+		local neutralised = {}
+		for _, child in ipairs(localRoot:GetChildren()) do
+			if child:IsA("BodyVelocity") then
+				neutralised[child] = { "MaxForce", child.MaxForce }
+				child.MaxForce = Vector3.zero
+			elseif child:IsA("BodyGyro") then
+				neutralised[child] = { "MaxTorque", child.MaxTorque }
+				child.MaxTorque = Vector3.zero
+			end
+		end
+		local keep = Instance.new("BodyVelocity")
+		keep.Name = "ApexFling"
+		keep.Velocity = Vector3.new(9e8, 9e8, 9e8) * scale
+		keep.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+		keep.Parent = localRoot
+
+		local spiked = false
+		local started = os.clock()
+		local maxTime = if power >= 250 then 3 else 2.2
+		local angle = 0
+		pcall(function()
+			while targetUsable() and mineUsable() and os.clock() - started < maxTime do
+				local speed = root.AssemblyLinearVelocity.Magnitude
+				if speed > 350 then spiked = true break end
+				local move = targetHumanoid.MoveDirection * speed / 1.25
+				if speed < 50 then
+					angle += 100
+					local spin = CFrame.Angles(math.rad(angle), 0, 0)
+					local offsets = {
+						CFrame.new(0, 1.5, 0) + move,
+						CFrame.new(0, -1.5, 0) + move,
+						CFrame.new(2.25, 1.5, -2.25) + move,
+						CFrame.new(-2.25, -1.5, 2.25) + move,
+						CFrame.new(0, 1.5, 0) + targetHumanoid.MoveDirection,
+						CFrame.new(0, -1.5, 0) + targetHumanoid.MoveDirection,
+					}
+					for _, offset in ipairs(offsets) do
+						if not (targetUsable() and mineUsable()) then break end
+						place(offset, spin)
+						runService.Heartbeat:Wait()
+					end
+				else
+					local walk = targetHumanoid.WalkSpeed
+					local steps = {
+						{ CFrame.new(0, 1.5, walk), CFrame.Angles(math.rad(90), 0, 0) },
+						{ CFrame.new(0, -1.5, -walk), CFrame.Angles(0, 0, 0) },
+						{ CFrame.new(0, 1.5, walk), CFrame.Angles(math.rad(90), 0, 0) },
+						{ CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(90), 0, 0) },
+						{ CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0) },
+						{ CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(-90), 0, 0) },
+						{ CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0) },
+					}
+					for _, step in ipairs(steps) do
+						if not (targetUsable() and mineUsable()) then break end
+						place(step[1], step[2])
+						runService.Heartbeat:Wait()
+					end
+				end
+			end
+		end)
+
+		pcall(function() keep:Destroy() end)
+		for object, data in pairs(neutralised) do
+			if object.Parent then pcall(function() object[data[1]] = data[2] end) end
+		end
+		return spiked
+	end
+
+	local flung = false
+	local tries = 0
+	local okRun, runError = pcall(function()
+		for index = 1, 4 do
+			if not targetUsable() or not mineUsable() then break end
+			tries = index
+			startPos = root.Position
+			local spiked = attempt()
+			goHome()
+			if spiked or not targetUsable() then
+				-- give the replicated velocity time to turn into real displacement
+				local waited = os.clock()
+				while not launched() and os.clock() - waited < 0.8 do runService.Heartbeat:Wait() end
+			end
+			if launched() then flung = true break end
+			runService.Heartbeat:Wait()
+		end
+	end)
+	if not flung and launched() then flung = true end
+	if not okRun then pcall(goHome) end
+
+	pcall(function() workspace.FallenPartsDestroyHeight = oldDestroyHeight end)
+	if localHumanoid then
+		pcall(function() localHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
+		if camera then pcall(function() camera.CameraSubject = localHumanoid end) end
+	end
+	combat.Flinging = false
+	if combat.Mover then combat.Mover.Flinging = false end
+
+	if flung then return true end
+	if not okRun then return false, "Fling errored: " .. tostring(runError) end
+	if not mineUsable() then return false, "You died while flinging" end
+	return false, "Target didn't fly after " .. tostring(tries) .. " tries"
+end
+
 function Combat.flingTarget(combat, player, power)
 	power = math.clamp(tonumber(power) or 180, 40, 600)
 	if not player then
@@ -1695,151 +1876,15 @@ function Combat.flingTarget(combat, player, power)
 		return false, "Another action is running"
 	end
 
-	local flingError = nil
-	local ok = combat.Run(function()
-		local runService = game:GetService("RunService")
-		local myCharacter = localRoot.Parent
-		local localHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
-		local camera = workspace.CurrentCamera
-		local oldCFrame = localRoot.CFrame
-		local targetHead = character:FindFirstChild("Head") or root
-		local oldDestroyHeight = workspace.FallenPartsDestroyHeight
-
-		combat.Flinging = true
-		if combat.Mover then
-			combat.Mover.Flinging = true
-			-- farm / other holders rewrite the CFrame every Heartbeat and would kill the fling
-			if combat.Mover.Conn then pcall(combat.Mover.Stop) end
-		end
-
-		-- being thrown out of the map must not kill you
-		pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
-		if camera then pcall(function() camera.CameraSubject = targetHead end) end
-
-		-- own body movers (fly) fight the velocity we set: neutralise them for the duration
-		local neutralised = {}
-		for _, child in ipairs(localRoot:GetChildren()) do
-			if child:IsA("BodyVelocity") then
-				neutralised[child] = { "MaxForce", child.MaxForce }
-				child.MaxForce = Vector3.zero
-			elseif child:IsA("BodyGyro") then
-				neutralised[child] = { "MaxTorque", child.MaxTorque }
-				child.MaxTorque = Vector3.zero
-			end
-		end
-
-		-- the classic skid fling: our root sits inside the target spinning at absurd speed, the
-		-- velocity is only huge for the physics step, so the target takes the hit, not us
-		local keep = Instance.new("BodyVelocity")
-		keep.Name = "ApexFling"
-		keep.Velocity = Vector3.new(9e8, 9e8, 9e8)
-		keep.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
-		keep.Parent = localRoot
-		if localHumanoid then
-			pcall(function() localHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
-		end
-
-		local function place(basePart, offset, angle)
-			local target = CFrame.new(basePart.Position) * offset * angle
-			if myCharacter then pcall(function() myCharacter:PivotTo(target) end) end
-			localRoot.CFrame = target
-			localRoot.Velocity = Vector3.new(9e7, 9e7 * 10, 9e7)
-			localRoot.RotVelocity = Vector3.new(9e8, 9e8, 9e8)
-		end
-
-		local function alive()
-			return root.Parent == character
-				and localRoot.Parent ~= nil
-				and player.Parent ~= nil
-				and targetHumanoid.Health > 0
-				and not targetHumanoid.Sit
-				and (not localHumanoid or localHumanoid.Health > 0)
-		end
-
-		local started = os.clock()
-		local success, failure = pcall(function()
-			local angle = 0
-			local maxTime = if power >= 250 then 3 else 2
-			while alive() and os.clock() - started < maxTime do
-				if root.Velocity.Magnitude > 500 then break end -- launched
-				local move = targetHumanoid.MoveDirection * root.Velocity.Magnitude / 1.25
-				if root.Velocity.Magnitude < 50 then
-					angle += 100
-					local spin = CFrame.Angles(math.rad(angle), 0, 0)
-					local offsets = {
-						CFrame.new(0, 1.5, 0) + move,
-						CFrame.new(0, -1.5, 0) + move,
-						CFrame.new(2.25, 1.5, -2.25) + move,
-						CFrame.new(-2.25, -1.5, 2.25) + move,
-						CFrame.new(0, 1.5, 0) + targetHumanoid.MoveDirection,
-						CFrame.new(0, -1.5, 0) + targetHumanoid.MoveDirection,
-					}
-					for _, offset in ipairs(offsets) do
-						if not alive() then break end
-						place(root, offset, spin)
-						runService.Heartbeat:Wait()
-					end
-				else
-					local walk = targetHumanoid.WalkSpeed
-					local steps = {
-						{ CFrame.new(0, 1.5, walk), CFrame.Angles(math.rad(90), 0, 0) },
-						{ CFrame.new(0, -1.5, -walk), CFrame.Angles(0, 0, 0) },
-						{ CFrame.new(0, 1.5, walk), CFrame.Angles(math.rad(90), 0, 0) },
-						{ CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(90), 0, 0) },
-						{ CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0) },
-						{ CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(-90), 0, 0) },
-						{ CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0) },
-					}
-					for _, step in ipairs(steps) do
-						if not alive() then break end
-						place(root, step[1], step[2])
-						runService.Heartbeat:Wait()
-					end
-				end
-			end
-		end)
-
-		pcall(function() keep:Destroy() end)
-		for object, data in pairs(neutralised) do
-			if object.Parent then pcall(function() object[data[1]] = data[2] end) end
-		end
-		if localHumanoid then
-			pcall(function() localHumanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
-		end
-		if camera and localHumanoid then pcall(function() camera.CameraSubject = localHumanoid end) end
-
-		-- walk back to where we started and kill every leftover velocity before handing control back
-		local returned = os.clock()
-		repeat
-			if not localRoot.Parent then break end
-			local home = oldCFrame * CFrame.new(0, 0.5, 0)
-			if myCharacter then pcall(function() myCharacter:PivotTo(home) end) end
-			localRoot.CFrame = home
-			if localHumanoid then pcall(function() localHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
-			if myCharacter then
-				for _, part in ipairs(myCharacter:GetChildren()) do
-					if part:IsA("BasePart") then
-						part.Velocity = Vector3.zero
-						part.RotVelocity = Vector3.zero
-					end
-				end
-			end
-			runService.Heartbeat:Wait()
-		until (localRoot.Position - oldCFrame.Position).Magnitude < 25 or os.clock() - returned > 3
-
-		pcall(function() workspace.FallenPartsDestroyHeight = oldDestroyHeight end)
-		combat.Flinging = false
-		if combat.Mover then combat.Mover.Flinging = false end
-		if not success then
-			flingError = tostring(failure)
-			error(failure, 0)
-		end
+	local landed, reason = false, "Fling errored"
+	local ran = combat.Run(function()
+		landed, reason = Combat.flingRun(combat, player, localRoot, power)
 	end)
-
+	-- never leave these stuck, a stuck flag is what made later presses do nothing
 	combat.Flinging = false
 	if combat.Mover then combat.Mover.Flinging = false end
-	if ok then return true end
-	return false, flingError or "Fling errored"
+	if not ran then return false, "Fling errored" end
+	return landed, reason
 end
 
 
@@ -3668,13 +3713,51 @@ function Combat.create(dependencies: CombatDependencies): any
 		return combat.Fling(s, power)
 	end
 	function combat.FlingAll(power)
-		for _, t in ipairs(combat.Targets()) do
-			pcall(function()
-				combat.Fling(t.Player, power or 180)
-			end)
-			task.wait(0.12)
-		end
-		return true
+		if combat.FlingAllRunning then return false, "Fling all is already running" end
+		combat.FlingAllRunning = true
+		local flung, total = 0, 0
+		local okAll, failure = pcall(function()
+			-- own target list from the character state: PlayerData is not reliable outside a round
+			local localRoot = dependencies.LocalParts()
+			local list = {}
+			for _, candidate in ipairs(dependencies.Players:GetPlayers()) do
+				if candidate ~= dependencies.Player then
+					local character = candidate.Character
+					local root = character and character:FindFirstChild("HumanoidRootPart")
+					local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+					if root and humanoid and humanoid.Health > 0 then
+						table.insert(list, {
+							Player = candidate,
+							Dist = if localRoot then (root.Position - localRoot.Position).Magnitude else 0,
+						})
+					end
+				end
+			end
+			table.sort(list, function(left, right) return left.Dist < right.Dist end)
+			total = #list
+
+			local waited = os.clock()
+			while combat.Busy and os.clock() - waited < 5 do task.wait(0.1) end
+
+			local done = {}
+			for _ = 1, 2 do
+				for _, entry in ipairs(list) do
+					if not done[entry.Player] and dependencies.IsRunning() then
+						local ok = combat.Fling(entry.Player, power or 180)
+						if ok then
+							done[entry.Player] = true
+							flung += 1
+						end
+						task.wait(0.1)
+					end
+				end
+				if flung >= total then break end
+			end
+		end)
+		combat.FlingAllRunning = false
+		if not okAll then return false, "Fling all errored: " .. tostring(failure) end
+		if total == 0 then return false, "Nobody to fling" end
+		return flung > 0, "Flung " .. tostring(flung) .. "/" .. tostring(total)
 	end
 
 	function combat.HitboxExpand(size)
@@ -3779,7 +3862,7 @@ end
 
 function Round.isAlive(round: AliveRound, characterParts: (unknown) -> (unknown, unknown, HealthHumanoid?), player: unknown): boolean
 	local info = round.Info(player)
-	if not info or info.Dead then return false end
+	if info and info.Dead then return false end
 
 	local _, root, humanoid = characterParts(player)
 	if root == nil or humanoid == nil then return false end
@@ -5892,7 +5975,7 @@ function Interface.combatCallbacks(dependencies: CombatInterfaceDependencies): {
 					return
 				end
 				local ok, err = combat.FlingMurderer(flingPower())
-				dependencies.ShowResult(ok, err or "Fling failed", "Fling sent")
+				dependencies.ShowResult(ok, err or "Fling failed", "Target flung")
 			end)
 		end,
 		["Fling Sheriff"] = function()
@@ -5907,7 +5990,7 @@ function Interface.combatCallbacks(dependencies: CombatInterfaceDependencies): {
 					return
 				end
 				local ok, err = combat.Fling(sheriff, flingPower())
-				dependencies.ShowResult(ok, err or "Fling failed", "Fling sent")
+				dependencies.ShowResult(ok, err or "Fling failed", "Target flung")
 			end)
 		end,
 		["Fling All"] = function()
@@ -5916,8 +5999,8 @@ function Interface.combatCallbacks(dependencies: CombatInterfaceDependencies): {
 					dependencies.ShowMessage("Fling not available")
 					return
 				end
-				combat.FlingAll(flingPower())
-				dependencies.ShowMessage("Fling all sent")
+				local ok, message = combat.FlingAll(flingPower())
+				dependencies.ShowMessage(message or (ok and "Fling all done" or "Fling all failed"))
 			end)
 		end,
 		["Fling Selected"] = function()
@@ -5937,7 +6020,7 @@ function Interface.combatCallbacks(dependencies: CombatInterfaceDependencies): {
 					return
 				end
 				local ok, err = combat.Fling(target, flingPower())
-				dependencies.ShowResult(ok, err or "Fling failed", "Fling sent")
+				dependencies.ShowResult(ok, err or "Fling failed", "Target flung")
 			end)
 		end,
 		["Panic"] = function()
